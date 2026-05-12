@@ -1,0 +1,25 @@
+services:
+  cch-sse-shim:
+    build:
+      context: ./cch-sse-shim
+    container_name: cch-sse-shim
+    restart: unless-stopped
+    ports:
+      - "${SHIM_BIND_HOST:-0.0.0.0}:${SHIM_PORT:-18081}:18081"
+    environment:
+      - SHIM_LISTEN_ADDR=:18081
+      - SHIM_UPSTREAM_BASE_URL=${SHIM_UPSTREAM_BASE_URL:-http://sub2api:8080}
+      - SHIM_TERMINAL_EOF_TIMEOUT_MS=${SHIM_TERMINAL_EOF_TIMEOUT_MS:-5000}
+      - SHIM_HELD_TRAILER_MAX_BYTES=${SHIM_HELD_TRAILER_MAX_BYTES:-2097152}
+      - TZ=${TZ:-Asia/Shanghai}
+    depends_on:
+      sub2api:
+        condition: service_healthy
+    networks:
+      - sub2api-network
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:18081/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
