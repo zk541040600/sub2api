@@ -611,6 +611,11 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 
 	// DeepSeek / Kimi 原生 Responses 端点为无状态实现（见 normalizeDeepSeekResponsesRequestBody）。
 	body = normalizeDeepSeekResponsesRequestBody(account, body)
+	// 按最终出站正文计量：归一化可能改写 input 或删除历史引用，
+	// 入口时看到的正文不再代表本次实际发送内容。
+	if err := s.admitOpenAIHTTPContext(c, body, gjson.GetBytes(body, "model").String(), account); err != nil {
+		return nil, err
+	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(body))
 	if err != nil {

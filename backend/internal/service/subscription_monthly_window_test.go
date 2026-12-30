@@ -14,8 +14,9 @@ import (
 
 type activateWindowUserSubRepo struct {
 	userSubRepoNoop
-	dailyStart    time.Time
-	periodicStart time.Time
+	dailyStart   time.Time
+	weeklyStart  time.Time
+	monthlyStart time.Time
 }
 
 type monthlyResetUserSubRepo struct {
@@ -30,9 +31,10 @@ func (r *monthlyResetUserSubRepo) ResetMonthlyUsage(_ context.Context, _ int64, 
 	return nil
 }
 
-func (r *activateWindowUserSubRepo) ActivateWindows(_ context.Context, _ int64, dailyStart, periodicStart time.Time) error {
+func (r *activateWindowUserSubRepo) ActivateWindows(_ context.Context, _ int64, dailyStart, weeklyStart, monthlyStart time.Time) error {
 	r.dailyStart = dailyStart
-	r.periodicStart = periodicStart
+	r.weeklyStart = weeklyStart
+	r.monthlyStart = monthlyStart
 	return nil
 }
 
@@ -50,9 +52,10 @@ func TestDelayedFirstUseAnchorsMonthlyWindowAtActivation(t *testing.T) {
 
 	require.NoError(t, svc.CheckAndActivateWindow(context.Background(), sub))
 
-	require.Equal(t, activatedAt, repo.periodicStart)
+	require.Equal(t, timezone.StartOfWeek(activatedAt), repo.weeklyStart)
+	require.Equal(t, activatedAt, repo.monthlyStart)
 	require.Equal(t, timezone.StartOfDay(activatedAt), repo.dailyStart)
-	monthlyWindowStart := repo.periodicStart
+	monthlyWindowStart := repo.monthlyStart
 	resetAt, ok := sub.automaticWindowStartAt(&monthlyWindowStart, 30*24*time.Hour, activatedAt.Add(30*24*time.Hour))
 	require.True(t, ok)
 	require.Equal(t, activatedAt.Add(30*24*time.Hour), resetAt)
@@ -208,26 +211,15 @@ func TestValidateAndCheckLimitsRejectsExactExpiry(t *testing.T) {
 }
 
 func TestAutomaticWindowsAllowPartialFinalDailyAndWeeklyPeriods(t *testing.T) {
-	startsAt := time.Date(2026, 7, 1, 15, 45, 0, 0, time.UTC)
-	legacyWindowStart := startOfDay(startsAt)
-	tests := []struct {
-		name      string
-		period    time.Duration
-		expiresAt time.Time
-	}{
-		{name: "daily", period: 24 * time.Hour, expiresAt: startsAt.Add(36 * time.Hour)},
-		{name: "weekly", period: 7 * 24 * time.Hour, expiresAt: startsAt.Add(10 * 24 * time.Hour)},
+	startsAt := time.Date(2026, 7, 1, 15, 45, 0, 0, timezone.Location())
+	sub := &UserSubscription{
+		StartsAt:          startsAt,
+		ExpiresAt:         startsAt.AddDate(0, 0, 10),
+		DailyWindowStart:  ptrTime(timezone.StartOfDay(startsAt)),
+		WeeklyWindowStart: ptrTime(timezone.StartOfWeek(startsAt)),
 	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			sub := &UserSubscription{StartsAt: startsAt, ExpiresAt: tt.expiresAt}
-			resetAt, ok := sub.automaticWindowStartAt(&legacyWindowStart, tt.period, startsAt.Add(tt.period))
-
-			require.True(t, ok)
-			require.Equal(t, startsAt.Add(tt.period), resetAt)
-		})
-	}
+	require.True(t, sub.NeedsDailyResetAt(timezone.StartOfDay(startsAt).AddDate(0, 0, 1)))
+	require.True(t, sub.NeedsWeeklyResetAt(time.Date(2026, 7, 6, 0, 0, 0, 0, timezone.Location())))
 }
 
 func TestAutomaticWindowPreservesPersistedManualAnchorAndAdvancesWholePeriods(t *testing.T) {

@@ -29,3 +29,28 @@ func TestBuildOpenAIEndpointURLPreservesURLComponents(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildOpenAIResponsesInputTokensURL(t *testing.T) {
+	tests := []struct {
+		name string
+		base string
+		want string
+	}{
+		{name: "origin", base: "https://api.openai.com", want: "https://api.openai.com/v1/responses/input_tokens"},
+		{name: "origin trailing slash", base: "https://api.openai.com/", want: "https://api.openai.com/v1/responses/input_tokens"},
+		{name: "v1", base: "https://api.openai.com/v1", want: "https://api.openai.com/v1/responses/input_tokens"},
+		{name: "v1 trailing slash", base: "https://api.openai.com/v1/", want: "https://api.openai.com/v1/responses/input_tokens"},
+		{name: "responses endpoint", base: "https://api.openai.com/v1/responses", want: "https://api.openai.com/v1/responses/input_tokens"},
+		{name: "responses trailing slash and query", base: "https://api.openai.com/v1/responses/?tenant=a&redirect=/next#stale", want: "https://api.openai.com/v1/responses/input_tokens?tenant=a&redirect=/next"},
+		{name: "responses without version", base: "https://upstream.example/responses", want: "https://upstream.example/responses/input_tokens"},
+		{name: "prefixed version", base: "https://upstream.example/openai/v2/responses", want: "https://upstream.example/openai/v2/responses/input_tokens"},
+		{name: "v1 query", base: "https://api.openai.com/v1?tenant=a", want: "https://api.openai.com/v1/responses/input_tokens?tenant=a"},
+		{name: "already count endpoint", base: "https://api.openai.com/v1/responses/input_tokens/?tenant=a", want: "https://api.openai.com/v1/responses/input_tokens?tenant=a"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, buildOpenAIResponsesInputTokensURL(tt.base))
+		})
+	}
+}

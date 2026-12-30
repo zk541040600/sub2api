@@ -83,6 +83,10 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	if account == nil {
 		return errors.New("account is nil")
 	}
+	// 先拒绝重复键，再提取模型，防止同一帧被准入层与上游解释成不同请求。
+	if err := s.admitOpenAIWSContextJSON(ctx, c, clientConn, hooks, firstClientMessage); err != nil {
+		return err
+	}
 	// A handler may reuse the same gin context across account failover attempts.
 	// Never let an OAuth attempt's response aliases leak into the next account.
 	setCodexToolNameReverse(c, nil)
@@ -92,6 +96,24 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	if err := validateOpenAIWSBearerToken(account, token); err != nil {
 		return err
 	}
+
+	contextHooks := OpenAIWSIngressHooks{}
+	if hooks != nil {
+		contextHooks = *hooks
+	}
+	previousAfterTurn := contextHooks.AfterTurn
+	contextAPIKeyID := getAPIKeyIDFromContext(c)
+	// 成功轮次先记录数字用量，供后续 previous_response_id 补历史；失败轮次不作为
+	// 可引用历史，避免后续引用未完整完成的响应，然后继续执行调用方原有回调。
+	contextHooks.AfterTurn = func(turn int, result *OpenAIForwardResult, turnErr error) {
+		if turnErr == nil {
+			s.rememberOpenAIContextUsage(contextAPIKeyID, result)
+		}
+		if previousAfterTurn != nil {
+			previousAfterTurn(turn, result, turnErr)
+		}
+	}
+	hooks = &contextHooks
 
 	// 预取一次 OpenAI Fast Policy settings，绑定到 ctx，让该 WS session
 	// 内所有帧的 evaluateOpenAIFastPolicy 调用复用同一份快照，避免每帧
@@ -235,6 +257,11 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		}
 		if !gjson.ValidBytes(trimmed) {
 			return openAIWSClientPayload{}, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", errors.New("invalid json"))
+		}
+
+		// 后续轮次也要拒绝嵌套重复键，不能只保护首帧或顶层模型名。
+		if err := s.admitOpenAIWSContextJSON(ctx, c, clientConn, hooks, trimmed); err != nil {
+			return openAIWSClientPayload{}, err
 		}
 
 		values := gjson.GetManyBytes(trimmed, "type", "model", "prompt_cache_key", "previous_response_id")
@@ -465,6 +492,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				blocked,
 			)
 		}
+		// 采用 Fast Policy 改写后的正文；上下文计量在实际发送前、完成历史重放后执行。
 		normalized = policyApplied
 		ingressSessionOriginalModel = originalModel
 
@@ -676,6 +704,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 					return fmt.Errorf("resolve Grok websocket cache identity: %w", err)
 				}
 			}
+			// bridge 会移除 WS 引用并适配工具；计量留给其最终 HTTP 构造器，避免按适配前正文误拒绝。
 			result, bridgeErr := s.proxyOpenAIWSHTTPBridgeTurn(
 				ctx,
 				c,
@@ -691,6 +720,12 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				turn,
 				writeClientMessage,
 			)
+			var contextRefusal *OpenAIContextLimitError
+			if errors.As(bridgeErr, &contextRefusal) {
+				// 构造器原样返回准入拒绝；由持有 WS 连接的入口发送协议错误并关闭，
+				// 不归因账号故障，也不进入后续的换号处理。
+				return s.rejectOpenAIWSContext(ctx, c, clientConn, hooks, contextRefusal)
+			}
 			if bridgeErr != nil && isOpenAIWSSessionPreempted(ctx) {
 				return errOpenAIWSSessionPreempted
 			}
@@ -1808,6 +1843,10 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			)
 		}
 
+		// 自动衔接和历史重放会改写正文，因此在实际发送前再做一次准入。
+		if err := s.admitOpenAIWSContext(ctx, c, clientConn, hooks, currentPayload, gjson.GetBytes(currentPayload, "model").String(), account); err != nil {
+			return err
+		}
 		result, relayErr := sendAndRelay(turn, sessionLease, currentPayload, currentPayloadBytes, currentOriginalModel, currentImageBillingModel, currentImageSizeTier, currentImageInputSize, currentRequestedReasoningEffort)
 		if relayErr != nil {
 			lastTurnClean = false

@@ -9,65 +9,48 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// 周窗口初始化在开通日零点（legacy anchor）时，automaticWindowStartAt 会把实际
-// 推进锚点修正为 StartsAt。展示层的 WeeklyResetTime 必须应用同一修正，
-// 否则用户看到的重置时间会比实际重置时间早（差值 = StartsAt 的时分秒）。
-func TestWeeklyResetTime_LegacyMidnightAnchor_UsesStartsAt(t *testing.T) {
-	startsAt := time.Date(2026, 7, 31, 13, 37, 6, 0, time.FixedZone("UTC+8", 8*3600))
-	windowStart := startOfDay(startsAt)
-
-	sub := &UserSubscription{
-		StartsAt:          startsAt,
-		ExpiresAt:         startsAt.AddDate(0, 0, 30),
-		WeeklyWindowStart: ptrTime(windowStart),
+// 开通日、首次使用和手动重置的具体时刻都不能改变下个周一的刷新时间。
+func TestWeeklyResetTime_MondayMidnight(t *testing.T) {
+	monday := time.Date(2027, 1, 4, 0, 0, 0, 0, timezone.Location())
+	for _, previous := range []time.Time{
+		monday.AddDate(0, 0, -7),
+		monday.AddDate(0, 0, -4).Add(9 * time.Hour),
+		monday.Add(-time.Second).UTC(),
+	} {
+		sub := &UserSubscription{
+			StartsAt:          monday.AddDate(0, 0, -7).Add(12 * time.Hour),
+			ExpiresAt:         monday.AddDate(0, 0, 30),
+			WeeklyWindowStart: ptrTime(previous),
+		}
+		require.Equal(t, monday, *sub.WeeklyResetTime())
+		require.False(t, sub.NeedsWeeklyResetAt(monday.Add(-time.Nanosecond)))
+		require.True(t, sub.NeedsWeeklyResetAt(monday.UTC()))
+		sub.ExpiresAt = monday
+		require.False(t, sub.NeedsWeeklyResetAt(monday))
 	}
-
-	got := sub.WeeklyResetTime()
-	require.NotNil(t, got)
-	assert.True(t, startsAt.Add(7*24*time.Hour).Equal(*got),
-		"legacy 午夜锚点应按 StartsAt+7d 计算重置时间，而不是窗口起点+7d")
 }
 
-// 非 legacy 锚点（手动重置或已推进过的窗口）保持权威，不做修正。
-func TestWeeklyResetTime_RegularAnchor_UsesWindowStart(t *testing.T) {
-	startsAt := time.Date(2026, 7, 31, 13, 37, 6, 0, time.FixedZone("UTC+8", 8*3600))
-	windowStart := startsAt.Add(7 * 24 * time.Hour) // 已推进过一轮，非开通日零点
-
-	sub := &UserSubscription{
-		StartsAt:          startsAt,
-		ExpiresAt:         startsAt.AddDate(0, 0, 30),
-		WeeklyWindowStart: ptrTime(windowStart),
-	}
-
-	got := sub.WeeklyResetTime()
-	require.NotNil(t, got)
-	assert.True(t, windowStart.Add(7*24*time.Hour).Equal(*got),
-		"非 legacy 锚点应按窗口起点+7d 计算重置时间")
+func TestWeeklyWindow_DisplayBeforeFirstRequest(t *testing.T) {
+	monday := time.Date(2027, 1, 4, 0, 0, 0, 0, timezone.Location())
+	subs := []UserSubscription{{
+		ExpiresAt:         monday.AddDate(0, 0, 30),
+		WeeklyWindowStart: ptrTime(monday.AddDate(0, 0, -20)),
+		WeeklyUsageUSD:    900,
+	}, {
+		ExpiresAt:         monday.AddDate(0, 0, 30),
+		WeeklyWindowStart: &monday,
+		WeeklyUsageUSD:    42,
+	}, {}}
+	normalizeExpiredWindowsAt(subs, monday.Add(6*time.Hour))
+	require.Equal(t, monday, *subs[0].WeeklyWindowStart)
+	require.Zero(t, subs[0].WeeklyUsageUSD)
+	require.Equal(t, monday.AddDate(0, 0, 7), *subs[0].WeeklyResetTime())
+	require.Equal(t, 42.0, subs[1].WeeklyUsageUSD)
+	require.Nil(t, subs[2].WeeklyWindowStart)
+	require.Nil(t, subs[2].WeeklyResetTime())
 }
 
-// 展示与执行一致性：WeeklyResetTime 前一秒窗口不应推进，到点后应推进。
-func TestWeeklyResetTime_MatchesAutomaticWindowStart(t *testing.T) {
-	startsAt := time.Date(2026, 7, 31, 13, 37, 6, 0, time.FixedZone("UTC+8", 8*3600))
-	windowStart := startOfDay(startsAt)
-
-	sub := &UserSubscription{
-		StartsAt:          startsAt,
-		ExpiresAt:         startsAt.AddDate(0, 0, 30),
-		WeeklyWindowStart: ptrTime(windowStart),
-	}
-
-	resetAt := *sub.WeeklyResetTime()
-
-	_, ok := sub.automaticWindowStartAt(sub.WeeklyWindowStart, 7*24*time.Hour, resetAt.Add(-time.Second))
-	assert.False(t, ok, "展示的重置时间之前窗口不应可推进")
-
-	newStart, ok := sub.automaticWindowStartAt(sub.WeeklyWindowStart, 7*24*time.Hour, resetAt)
-	assert.True(t, ok, "到达展示的重置时间后窗口应可推进")
-	assert.True(t, resetAt.Equal(newStart), "推进后的新窗口起点应等于展示的重置时间")
-}
-
-// 月窗口与周窗口同属期限对齐滚动窗口，应用同一 legacy 锚点修正。
-// 日窗口按日历日对齐（见 automaticDailyWindowStartAt），不走此修正，故不在此覆盖。
+// 月额度仍然从开通时刻起算。
 func TestMonthlyResetTime_LegacyMidnightAnchor_UsesStartsAt(t *testing.T) {
 	startsAt := time.Date(2026, 7, 31, 13, 37, 6, 0, time.FixedZone("UTC+8", 8*3600))
 	windowStart := startOfDay(startsAt)
@@ -103,5 +86,5 @@ func TestDailyResetTime_UnaffectedByWindowResetAnchor(t *testing.T) {
 	assert.True(t, got.Equal(base.AddDate(0, 0, 1)),
 		"日窗口应保持日历日对齐（窗口起点所在日的次日 0 点）")
 	assert.False(t, got.Equal(startsAt.Add(24*time.Hour)),
-		"日窗口不应被 windowResetAnchor 修正成 StartsAt+24h（那是周/月的语义）")
+		"日窗口不应被 windowResetAnchor 修正成 StartsAt+24h")
 }

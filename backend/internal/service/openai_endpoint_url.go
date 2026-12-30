@@ -28,6 +28,10 @@ func buildOpenAIEndpointURL(base string, endpoint string) string {
 }
 
 func buildOpenAIResponsesInputTokensURL(base string) string {
+	// base 可能已是生成端点；此时只追加计数子资源，避免重复拼入 /v1/responses。
+	if parsed, err := url.Parse(strings.TrimSpace(base)); err == nil && strings.HasSuffix(strings.TrimRight(parsed.Path, "/"), "/responses") {
+		return buildOpenAIEndpointURL(base, "/input_tokens")
+	}
 	return buildOpenAIEndpointURL(base, "/v1/responses/input_tokens")
 }
 

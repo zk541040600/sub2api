@@ -79,7 +79,7 @@ func newOpenAIWSUnsupportedModelSwitchError(model string) error {
 }
 
 func shouldReportOpenAIWSProxyAccountFailure(err error) bool {
-	return err != nil && !errors.Is(err, errOpenAIWSUnsupportedModelSwitch) && !service.IsOpenAIWSSessionPreemptedError(err)
+	return err != nil && !service.IsOpenAIContextLimitError(err) && !errors.Is(err, errOpenAIWSUnsupportedModelSwitch) && !service.IsOpenAIWSSessionPreemptedError(err)
 }
 
 // openAIWSIngressEndedByClient reports whether a finished ingress WebSocket turn
@@ -100,10 +100,10 @@ func shouldReportOpenAIWSProxyAccountFailure(err error) bool {
 //     check for 1000 alone never matched it either.
 //
 // The last two fell through to shouldReportOpenAIWSProxyAccountFailure, which
-// filters only model-switch and session-preemption errors. Everything else
-// reaches ObserveOpenAIAPIKeyHealthFailure and scheduler.ReportResult(false), so
-// a client that merely disconnected counted against the upstream account's
-// health and could trip it out of scheduling.
+// filters local context-limit refusals, model-switch, and session-preemption
+// errors. Everything else reaches ObserveOpenAIAPIKeyHealthFailure and
+// scheduler.ReportResult(false), so a client that merely disconnected counted
+// against the upstream account's health and could trip it out of scheduling.
 //
 // failoverClientGone already states the rule this restores for the HTTP failover
 // path — a cancelled client context "被误报成账号耗尽" is a bug, not a signal —
@@ -797,6 +797,10 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			}()
 			return h.gatewayService.Forward(c.Request.Context(), c, account, attemptBody)
 		}()
+		// 本地限额拒绝已返回客户端，不能换号重试或计入账号故障。
+		if service.IsOpenAIContextLimitError(err) {
+			return
+		}
 		var cyberBlockBodyHTTP []byte
 		if service.GetOpsCyberPolicy(c) != nil {
 			cyberBlockBodyHTTP = sessionHashBody
@@ -1390,6 +1394,10 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 			}()
 			return h.gatewayService.ForwardAsAnthropic(c.Request.Context(), c, account, forwardBody, promptCacheKey, defaultMappedModel)
 		}()
+		// 本地限额拒绝已返回客户端，不能换号重试或计入账号故障。
+		if service.IsOpenAIContextLimitError(err) {
+			return
+		}
 		var cyberBlockBodyMsg []byte
 		if service.GetOpsCyberPolicy(c) != nil {
 			cyberBlockBodyMsg = body
@@ -3219,6 +3227,14 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			err := h.gatewayService.ProxyResponsesWebSocketFromClient(ctx, c, wsConn, account, token, wsFirstMessage, hooks)
 			if err == nil {
 				reqLog.Info("openai.websocket_ingress_closed", zap.Int64("account_id", account.ID))
+				return
+			}
+			// 本地准入拒绝已发出错误事件；仅完成关闭，不报账号故障或代理告警。
+			if service.IsOpenAIContextLimitError(err) {
+				var contextCloseErr *service.OpenAIWSClientCloseError
+				if errors.As(err, &contextCloseErr) {
+					closeOpenAIClientWS(wsConn, contextCloseErr.StatusCode(), contextCloseErr.Reason())
+				}
 				return
 			}
 			if service.IsOpenAIWSSessionPreemptedError(err) {

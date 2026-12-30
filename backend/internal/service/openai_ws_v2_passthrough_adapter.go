@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -791,6 +792,10 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		return NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, blocked.Message, blocked)
 	}
 	firstClientMessage = updatedFirst
+	// Fast Policy 可能改写首帧模型或正文，按最终首帧再做上下文限额准入。
+	if err := s.admitOpenAIWSContext(ctx, c, clientConn, hooks, firstClientMessage, capturedSessionModel, account); err != nil {
+		return err
+	}
 
 	// 在 policy filter 之后再提取 service_tier / reasoning_effort 用于
 	// usage 上报：filter 命中时 service_tier 已经从 firstClientMessage 中删除，
@@ -970,6 +975,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			return restoreCodexToolNamesFromContext(c, payload)
 		},
 	}
+	// 标记本连接是否发生过无法从当前 response.create 重建的会话写入；
+	// 该变量只在客户端读取协程的 filter 中读写，无需加锁。
+	contextMutatedSeparately := false
 	policyClientConn := &openAIWSPolicyEnforcingFrameConn{
 		inner: clientFrameConn,
 		// 注意线程安全：filter 仅在 runClientToUpstream 这一条
@@ -980,8 +988,14 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			if msgType != coderws.MessageText && msgType != coderws.MessageBinary {
 				return payload, nil, nil
 			}
+			if err := s.admitOpenAIWSContextJSON(ctx, c, clientConn, hooks, payload); err != nil {
+				return payload, nil, err
+			}
 			eventType := strings.TrimSpace(gjson.GetBytes(payload, "type").String())
 			isResponseCreate := eventType == "response.create"
+			if eventType == "session.update" || eventType == "conversation.item.create" {
+				contextMutatedSeparately = true
+			}
 			responseCreateAt := time.Time{}
 			acceptedTurn := false
 			if isResponseCreate {
@@ -1111,6 +1125,19 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			//     覆盖（Store(nil)），因为 OpenAI 上游对该帧实际不传
 			//     service_tier 时按 default 处理，billing 应如实反映。
 			if policyErr == nil && blocked == nil && isResponseCreate {
+				// 独立写入的会话历史不在本帧内，不能用 HTTP 计数冒充完整会话用量；
+				// 当前帧的可见输入仍执行本地限额，未知历史本身不会导致拒绝。
+				if contextMutatedSeparately && s.openAIContextTokenLimit(model) > 0 {
+					var request map[string]json.RawMessage
+					if err := json.Unmarshal(out, &request); err != nil {
+						return out, nil, s.rejectOpenAIWSContext(ctx, c, clientConn, hooks, &OpenAIContextLimitError{Code: "context_usage_unavailable", Message: "Cannot count context: invalid JSON request."})
+					}
+					if err := s.checkOpenAILocalContextLimit(c, request, model, s.openAIContextTokenLimit(model), "separate_ws_context", true); err != nil {
+						return out, nil, s.rejectOpenAIWSContext(ctx, c, clientConn, hooks, err.(*OpenAIContextLimitError))
+					}
+				} else if err := s.admitOpenAIWSContext(ctx, c, clientConn, hooks, out, model, account); err != nil {
+					return out, nil, err
+				}
 				usageMeta.updateFromResponseCreate(out, model, requestModelForThisFrame)
 				_, actualModel := usageMeta.turnModels(requestModelForThisFrame)
 				SetOpsUpstreamModel(c, actualModel)

@@ -88,10 +88,8 @@ func (s *UserSubscription) NeedsWeeklyReset() bool {
 }
 
 func (s *UserSubscription) NeedsWeeklyResetAt(now time.Time) bool {
-	if s.WeeklyWindowStart == nil {
-		return false
-	}
-	return !now.Before(s.WeeklyWindowStart.Add(7 * 24 * time.Hour))
+	_, ok := s.automaticWeeklyWindowStartAt(now)
+	return ok
 }
 
 func (s *UserSubscription) NeedsMonthlyReset() bool {
@@ -111,9 +109,7 @@ func (s *UserSubscription) canAutomaticallyResetDailyAt(now time.Time) bool {
 }
 
 // automaticDailyWindowStartAt 计算日窗口按“配置时区日历日”对齐后的当前窗口起点。
-// 日额度固定在每天 0 点刷新（与周/月的期限对齐滚动窗口语义不同），因此只要持久化
-// 的窗口起点落在更早的日历日，就允许推进到今天 0 点。手动重置、激活等写入的任何
-// 非 0 点锚点都会在下一个 0 点被拉回日历日边界，不会永久漂移刷新时刻。
+// 日额度每天零点刷新。即使上次在白天手动重置，次日仍从零点起算。
 func (s *UserSubscription) automaticDailyWindowStartAt(now time.Time) (time.Time, bool) {
 	if s.DailyWindowStart == nil {
 		return time.Time{}, false
@@ -128,9 +124,22 @@ func (s *UserSubscription) automaticDailyWindowStartAt(now time.Time) (time.Time
 	return today, true
 }
 
-func (s *UserSubscription) canAutomaticallyResetWeeklyAt(now time.Time) bool {
-	_, ok := s.automaticWindowStartAt(s.WeeklyWindowStart, 7*24*time.Hour, now)
-	return ok
+// automaticWeeklyWindowStartAt 返回配置时区的本周一零点，以及是否需要刷新周额度。
+// 上次使用距今多周时，直接从本周开始计量。
+func (s *UserSubscription) automaticWeeklyWindowStartAt(now time.Time) (time.Time, bool) {
+	if s.WeeklyWindowStart == nil || !now.Before(s.ExpiresAt) {
+		return time.Time{}, false
+	}
+	monday := timezone.StartOfWeek(now)
+	return monday, monday.After(*s.WeeklyWindowStart)
+}
+
+// NormalizeWeeklyWindowForDisplay 只更新查询结果。计费仍用数据库里的原起点判断是否需要重置。
+func (s *UserSubscription) NormalizeWeeklyWindowForDisplay(now time.Time) {
+	if monday, ok := s.automaticWeeklyWindowStartAt(now); ok {
+		s.WeeklyWindowStart = &monday
+		s.WeeklyUsageUSD = 0
+	}
 }
 
 func (s *UserSubscription) canAutomaticallyResetMonthlyAt(now time.Time) bool {
@@ -138,13 +147,10 @@ func (s *UserSubscription) canAutomaticallyResetMonthlyAt(now time.Time) bool {
 	return ok
 }
 
-// windowResetAnchor 返回周/月窗口实际推进所依据的锚点。
+// windowResetAnchor 返回月窗口实际推进所依据的锚点。
 // 早期订阅把首个窗口初始化在开通日零点；只有这个初始值是无歧义的，之后出现的
 // 零点锚点可能来自手动重置，必须保持权威。
-// 自动推进（automaticWindowStartAt）与对外展示的重置时间（WeeklyResetTime/
-// MonthlyResetTime）必须共用这一修正，否则仪表盘显示的重置时间会早于窗口实际
-// 滚动的时间。
-// 日窗口按日历日对齐（automaticDailyWindowStartAt），不走这里。
+// 月额度自动重置和展示下次重置时间时都要按此规则修正。
 func (s *UserSubscription) windowResetAnchor(previous time.Time) time.Time {
 	legacyAnchor := startOfDay(s.StartsAt)
 	if legacyAnchor.Before(s.StartsAt) && previous.Equal(legacyAnchor) {
@@ -153,9 +159,9 @@ func (s *UserSubscription) windowResetAnchor(previous time.Time) time.Time {
 	return previous
 }
 
-// automaticWindowStartAt 计算周/月窗口（期限对齐滚动窗口）的当前窗口起点。
+// automaticWindowStartAt 计算月窗口（期限对齐滚动窗口）的当前窗口起点。
 // 窗口从锚点按整数个 period 步进，且不越过订阅到期时间，避免最后一个不完整
-// 周期重复发放额度（issue #5051）。日窗口不走此函数，见 automaticDailyWindowStartAt。
+// 周期重复发放额度（issue #5051）。日、周窗口不走此函数，见 automaticDailyWindowStartAt。
 func (s *UserSubscription) automaticWindowStartAt(previous *time.Time, period time.Duration, now time.Time) (time.Time, bool) {
 	if previous == nil {
 		return time.Time{}, false
@@ -192,7 +198,7 @@ func (s *UserSubscription) WeeklyResetTime() *time.Time {
 	if s.WeeklyWindowStart == nil {
 		return nil
 	}
-	t := s.windowResetAnchor(*s.WeeklyWindowStart).Add(7 * 24 * time.Hour)
+	t := timezone.StartOfWeek(*s.WeeklyWindowStart).AddDate(0, 0, 7)
 	return &t
 }
 

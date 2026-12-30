@@ -18,7 +18,18 @@ import (
 )
 
 // Forward forwards request to OpenAI API
-func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, account *Account, body []byte) (*OpenAIForwardResult, error) {
+func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, account *Account, body []byte) (contextResult *OpenAIForwardResult, contextErr error) {
+	// 先拒绝原始 JSON 歧义，避免协议转换时丢失重复键证据。
+	if err := s.admitOpenAIHTTPContextJSON(c, body); err != nil {
+		return nil, err
+	}
+	defer func() {
+		// 成功响应的实际用量供后续 previous_response_id 请求参考，不作为本轮精确历史计数。
+		if contextErr == nil {
+			s.rememberOpenAIContextUsage(getAPIKeyIDFromContext(c), contextResult)
+		}
+	}()
+
 	beginUpstreamResponseModelObservation(c)
 	ClearActualOpenAIUpstreamEndpoint(c)
 	if shouldForwardOpenAIResponsesViaRawChatCompletions(account) {
@@ -1405,6 +1416,11 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 	// DeepSeek / Kimi 原生 Responses 端点为无状态实现：强制 store=false、清除
 	// previous_response_id，避免携带状态字段被上游拒绝。
 	body = normalizeDeepSeekResponsesRequestBody(account, body)
+	// 按最终出站正文计量：归一化可能改写 input 或删除历史引用，
+	// 入口时看到的正文不再代表本次实际发送内容。
+	if err := s.admitOpenAIHTTPContext(c, body, gjson.GetBytes(body, "model").String(), account); err != nil {
+		return nil, err
+	}
 
 	req, err := http.NewRequestWithContext(ctx, "POST", targetURL, bytes.NewReader(body))
 	if err != nil {

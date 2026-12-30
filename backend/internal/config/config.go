@@ -979,6 +979,12 @@ const (
 
 // GatewayConfig API网关相关配置
 type GatewayConfig struct {
+	// OpenAISolInputTokenLimit：gpt-6.1-sol 的输入上下文阈值；优先按上游精确计数，
+	// 不可用时按可见输入估算，超过阈值才拒绝；默认 500000 token；0 禁用，负值在配置校验中拒绝。
+	OpenAISolInputTokenLimit int `mapstructure:"openai_sol_input_token_limit"`
+	// OpenAIAstraInputTokenLimit：gpt-6-astra（含 gpt-6 别名）的输入上下文阈值；
+	// 优先按上游精确计数，不可用时按可见输入估算，超过阈值才拒绝；默认 272000 token；0 禁用，负值在配置校验中拒绝。
+	OpenAIAstraInputTokenLimit int `mapstructure:"openai_astra_input_token_limit"`
 	// MinOutputTokens is the minimum max_output_tokens used when
 	// converting Chat Completions or Anthropic requests to Responses.
 	MinOutputTokens int `mapstructure:"min_output_tokens"`
@@ -2528,6 +2534,8 @@ func setDefaults() {
 	viper.SetDefault("gateway.image_concurrency.max_waiting_requests", 100)
 	viper.SetDefault("gateway.antigravity_fallback_cooldown_minutes", 1)
 	viper.SetDefault("gateway.antigravity_extra_retries", 10)
+	viper.SetDefault("gateway.openai_sol_input_token_limit", 500000)
+	viper.SetDefault("gateway.openai_astra_input_token_limit", 272000)
 	viper.SetDefault("gateway.max_body_size", int64(256*1024*1024))
 	viper.SetDefault("gateway.text_max_body_size", int64(32*1024*1024))
 	viper.SetDefault("gateway.upstream_response_read_max_bytes", DefaultUpstreamResponseReadMaxBytes)
@@ -3346,6 +3354,13 @@ func (c *Config) Validate() error {
 	}
 	if c.Idempotency.CleanupBatchSize <= 0 {
 		return fmt.Errorf("idempotency.cleanup_batch_size must be positive")
+	}
+	// 0 表示禁用对应限额；负值若被当作禁用会掩盖配置错误，启动时直接拒绝。
+	if c.Gateway.OpenAISolInputTokenLimit < 0 {
+		return fmt.Errorf("gateway.openai_sol_input_token_limit must be non-negative")
+	}
+	if c.Gateway.OpenAIAstraInputTokenLimit < 0 {
+		return fmt.Errorf("gateway.openai_astra_input_token_limit must be non-negative")
 	}
 	if c.Gateway.MaxBodySize <= 0 {
 		return fmt.Errorf("gateway.max_body_size must be positive")

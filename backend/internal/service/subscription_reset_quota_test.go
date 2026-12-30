@@ -26,7 +26,7 @@ type resetQuotaUserSubRepoStub struct {
 	resetWeeklyErr     error
 	resetMonthlyErr    error
 	dailyStart         time.Time
-	periodicStart      time.Time
+	monthlyStart       time.Time
 }
 
 func (r *resetQuotaUserSubRepoStub) GetByID(_ context.Context, id int64) (*UserSubscription, error) {
@@ -37,12 +37,12 @@ func (r *resetQuotaUserSubRepoStub) GetByID(_ context.Context, id int64) (*UserS
 	return &cp, nil
 }
 
-func (r *resetQuotaUserSubRepoStub) ResetUsageWindows(_ context.Context, _ int64, resetDaily, resetWeekly, resetMonthly bool, dailyStart, periodicStart time.Time) error {
+func (r *resetQuotaUserSubRepoStub) ResetUsageWindows(_ context.Context, _ int64, resetDaily, resetWeekly, resetMonthly bool, dailyStart, weeklyStart, monthlyStart time.Time) error {
 	r.resetDailyCalled = resetDaily
 	r.resetWeeklyCalled = resetWeekly
 	r.resetMonthlyCalled = resetMonthly
 	r.dailyStart = dailyStart
-	r.periodicStart = periodicStart
+	r.monthlyStart = monthlyStart
 	if resetDaily && r.resetDailyErr != nil {
 		return r.resetDailyErr
 	}
@@ -61,11 +61,11 @@ func (r *resetQuotaUserSubRepoStub) ResetUsageWindows(_ context.Context, _ int64
 	}
 	if resetWeekly {
 		r.sub.WeeklyUsageUSD = 0
-		r.sub.WeeklyWindowStart = &periodicStart
+		r.sub.WeeklyWindowStart = &weeklyStart
 	}
 	if resetMonthly {
 		r.sub.MonthlyUsageUSD = 0
-		r.sub.MonthlyWindowStart = &periodicStart
+		r.sub.MonthlyWindowStart = &monthlyStart
 	}
 	return nil
 }
@@ -79,8 +79,12 @@ func (r *resetQuotaUserSubRepoStub) ResetDailyUsage(_ context.Context, _ int64, 
 	return r.resetDailyErr
 }
 
-func (r *resetQuotaUserSubRepoStub) ResetWeeklyUsage(_ context.Context, _ int64, _ *time.Time, _ time.Time) error {
+func (r *resetQuotaUserSubRepoStub) ResetWeeklyUsage(_ context.Context, _ int64, expected *time.Time, start time.Time) error {
 	r.resetWeeklyCalled = true
+	if r.resetWeeklyErr == nil && r.sub.WeeklyWindowStart.Equal(*expected) {
+		r.sub.WeeklyWindowStart = &start
+		r.sub.WeeklyUsageUSD = 0
+	}
 	return r.resetWeeklyErr
 }
 
@@ -108,11 +112,11 @@ func TestAdminResetQuota_ResetBoth(t *testing.T) {
 	require.True(t, stub.resetDailyCalled, "应调用 ResetDailyUsage")
 	require.True(t, stub.resetWeeklyCalled, "应调用 ResetWeeklyUsage")
 	require.False(t, stub.resetMonthlyCalled, "不应调用 ResetMonthlyUsage")
-	// 手动重置后日窗口锚定当天 0 点（保持 0 点刷新节奏），周窗口锚定重置时刻。
+	// 手动重置当天用量和本周用量后，刷新时间保持不变。
 	require.Equal(t, timezone.StartOfDay(resetAt), stub.dailyStart)
-	require.Equal(t, resetAt, stub.periodicStart)
+	require.Equal(t, resetAt, stub.monthlyStart)
 	require.Equal(t, timezone.StartOfDay(resetAt), *result.DailyWindowStart)
-	require.Equal(t, resetAt, *result.WeeklyWindowStart)
+	require.Equal(t, timezone.StartOfWeek(resetAt), *result.WeeklyWindowStart)
 }
 
 func TestAdminResetQuota_ResetDailyOnly(t *testing.T) {
@@ -271,4 +275,45 @@ func TestAdminResetQuota_ReturnsRefreshedSub(t *testing.T) {
 	// 服务应返回第二次 GetByID 的刷新值而非初始的 99.9
 	require.Equal(t, float64(0), result.DailyUsageUSD, "返回的订阅应反映已归零的用量")
 	require.True(t, stub.resetDailyCalled)
+}
+
+func TestWeeklyReset_FirstRequestOnMonday(t *testing.T) {
+	monday := time.Date(2027, 1, 4, 0, 0, 0, 0, timezone.Location())
+	limit := 1000.0
+	group := &Group{WeeklyLimitUSD: &limit}
+	stub := &resetQuotaUserSubRepoStub{sub: &UserSubscription{
+		ID: 1, Group: group, Status: SubscriptionStatusActive,
+		ExpiresAt:         monday.AddDate(0, 0, 21),
+		WeeklyWindowStart: ptrTime(monday.Add(-time.Hour)),
+		WeeklyUsageUSD:    1001, MonthlyUsageUSD: 2100,
+	}}
+	svc := newResetQuotaSvc(stub)
+	ctx := context.Background()
+	svc.now = func() time.Time { return monday.Add(-time.Second) }
+	request := *stub.sub
+	maintenance, err := svc.ValidateAndCheckLimits(&request, group)
+	require.ErrorIs(t, err, ErrWeeklyLimitExceeded)
+	require.False(t, maintenance)
+
+	svc.now = func() time.Time { return monday }
+	progress, err := svc.GetSubscriptionProgress(ctx, 1)
+	require.NoError(t, err)
+	require.Equal(t, limit, progress.Weekly.RemainingUSD)
+	require.Equal(t, monday.AddDate(0, 0, 7), progress.Weekly.ResetsAt)
+	require.Equal(t, 1001.0, stub.sub.WeeklyUsageUSD)
+
+	maintenance, err = svc.ValidateAndCheckLimits(&request, group)
+	require.NoError(t, err)
+	require.True(t, maintenance)
+	fresh, err := svc.EnsureWindowMaintenance(ctx, &request)
+	require.NoError(t, err)
+	require.True(t, stub.resetWeeklyCalled)
+	require.Equal(t, monday, *fresh.WeeklyWindowStart)
+	require.Zero(t, fresh.WeeklyUsageUSD)
+	require.Equal(t, 2100.0, fresh.MonthlyUsageUSD)
+	fresh.WeeklyUsageUSD = 42
+	maintenance, err = svc.ValidateAndCheckLimits(fresh, group)
+	require.NoError(t, err)
+	require.False(t, maintenance)
+	require.Equal(t, 42.0, fresh.WeeklyUsageUSD)
 }

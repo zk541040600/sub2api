@@ -72,7 +72,18 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	promptCacheKey string,
 	defaultMappedModel string,
 	compatPromptCacheTenantIsolated bool,
-) (*OpenAIForwardResult, error) {
+) (contextResult *OpenAIForwardResult, contextErr error) {
+	// 先拒绝原始 JSON 歧义，避免协议转换时丢失重复键证据。
+	if err := s.admitOpenAIHTTPContextJSON(c, body); err != nil {
+		return nil, err
+	}
+	defer func() {
+		// 成功响应的实际用量供后续 previous_response_id 请求参考，不作为本轮精确历史计数。
+		if contextErr == nil {
+			s.rememberOpenAIContextUsage(getAPIKeyIDFromContext(c), contextResult)
+		}
+	}()
+
 	rememberOpenCodeInboundBody(c, body)
 	beginUpstreamResponseModelObservation(c)
 	ClearActualOpenAIUpstreamEndpoint(c)

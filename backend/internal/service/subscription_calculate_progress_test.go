@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -115,12 +116,10 @@ func TestCalculateProgress_WeeklyUsage(t *testing.T) {
 	assert.Equal(t, 50.0, progress.Weekly.Percentage)
 }
 
-// 周窗口初始化在开通日零点（legacy anchor）时，展示的 ResetsAt 应与
-// automaticWindowStartAt 的实际推进时间一致（StartsAt+7d），而非窗口起点+7d。
-func TestCalculateProgress_WeeklyResetsAt_LegacyMidnightAnchor(t *testing.T) {
+func TestCalculateProgress_WeeklyResetsAtMondayMidnight(t *testing.T) {
 	svc := newTestSubscriptionService()
-	startsAt := time.Date(2026, 7, 31, 13, 37, 6, 0, time.FixedZone("UTC+8", 8*3600))
-	weeklyStart := time.Date(startsAt.Year(), startsAt.Month(), startsAt.Day(), 0, 0, 0, 0, startsAt.Location())
+	startsAt := time.Date(2026, 7, 31, 13, 37, 6, 0, timezone.Location())
+	weeklyStart := timezone.StartOfWeek(startsAt)
 
 	sub := &UserSubscription{
 		ID:                1,
@@ -137,8 +136,7 @@ func TestCalculateProgress_WeeklyResetsAt_LegacyMidnightAnchor(t *testing.T) {
 	progress := svc.calculateProgress(sub, group)
 
 	require.NotNil(t, progress.Weekly)
-	assert.True(t, startsAt.Add(7*24*time.Hour).Equal(progress.Weekly.ResetsAt),
-		"legacy 午夜锚点的周窗口 ResetsAt 应为 StartsAt+7d，与实际推进时间一致")
+	assert.Equal(t, time.Date(2026, 8, 3, 0, 0, 0, 0, timezone.Location()), progress.Weekly.ResetsAt)
 }
 
 func TestCalculateProgress_MonthlyUsage(t *testing.T) {

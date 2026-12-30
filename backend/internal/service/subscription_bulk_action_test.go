@@ -55,16 +55,16 @@ func (r *bulkActionSubscriptionRepo) ExtendExpiry(_ context.Context, id int64, e
 	return nil
 }
 
-func (r *bulkActionSubscriptionRepo) ResetUsageWindows(_ context.Context, id int64, daily, weekly, monthly bool, dailyStart, periodicStart time.Time) error {
+func (r *bulkActionSubscriptionRepo) ResetUsageWindows(_ context.Context, id int64, daily, weekly, monthly bool, dailyStart, weeklyStart, monthlyStart time.Time) error {
 	sub := r.subscriptions[id]
 	if daily {
 		sub.DailyUsageUSD, sub.DailyWindowStart = 0, &dailyStart
 	}
 	if weekly {
-		sub.WeeklyUsageUSD, sub.WeeklyWindowStart = 0, &periodicStart
+		sub.WeeklyUsageUSD, sub.WeeklyWindowStart = 0, &weeklyStart
 	}
 	if monthly {
-		sub.MonthlyUsageUSD, sub.MonthlyWindowStart = 0, &periodicStart
+		sub.MonthlyUsageUSD, sub.MonthlyWindowStart = 0, &monthlyStart
 	}
 	r.mutated(id)
 	return nil
